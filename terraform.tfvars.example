@@ -1,0 +1,14 @@
+# Copy this file to terraform.tfvars and fill in your values
+proxmox_api_token_id            = "root@pam!terraform"
+proxmox_api_token_secret        = "546e8f9d-2295-4ae6-adf0-c9aba508adb9"
+
+# VM Configuration
+existing_vm_ids                 = [201, 202, 203, 204]
+vm_names                        = ["k8s-master-01", "k8s-worker-01", "k8s-worker-02", "k8s-worker-03"]
+vm_ips                          = ["", "", "", ""]
+
+# SSH Configuration
+ssh_username                    = "ubuntu"
+ssh_private_key_path            = "~/.ssh/id_rsa"
+ssh_public_key                  = "ssh-rsa dsfasdffadfsdf..." # Paste your public key here
+

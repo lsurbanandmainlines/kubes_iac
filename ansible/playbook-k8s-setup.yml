@@ -1,0 +1,316 @@
+---
+- name: Setup Kubernetes Cluster on Ubuntu Nodes
+  hosts: all
+  become: yes
+  vars:
+    kubernetes_version: "1.35"
+    pod_network_cidr: "10.244.0.0/16"
+    serice_cidr: "10.96.0.0/12"
+    containerd_version: "1.7"
+    docker_version: "24.0"
+  
+  tasks:
+    - name: Update apt cache
+      apt:
+        update_cache: yes
+        cache_valid_time: 3600
+
+    - name: Install required system packages
+      apt:
+        name:
+          - apt-transport-https
+          - ca-certificates
+          - curl
+          - gnupg
+          - lsb-release
+          - software-properties-common
+          - ufw
+          - jq
+          - cache_valid_time
+          - htop
+        state: present
+
+    - name: Disable swap
+      command: swappoff -a
+      when: ansible_swaptotal_mb > 0
+
+    - name: Remove sawp from fstab
+      lineinfile:
+        path: /etc/fstab
+        regexp: '^.*swap.*$'
+        state: absent
+    
+    - name: Load kernel modules
+      modprobe: 
+        name: "{{ item }}"
+        state: present
+      loop:
+        - overlay
+        - br_netfilter
+
+    - name: Configure kernel modules persistence
+      copy:
+        content: |
+          overlay
+          br_netfilter
+        dest: /etc/modules-load.d/k8s.conf
+        mode: '0644'
+
+    - name: Configure sysctl for Kubernetes
+      copy:
+        content: |
+          net.bridge.bridge-nf-call-iptables = 1
+          net.bridge.bridge-nf-call-ip6tables = 1
+          net.ipv4.ip_forward = 1
+        dest: /etc/sysctl.d/k8s.conf
+        mode: '0644'
+
+    - name: Apply sysctl parameters
+      command: sysctl --system
+
+    - name: Configure UFW - Allow SSH
+      ufw:
+        rule: Allow
+        port: '22'
+        proto: tcp
+
+    - name: Configure UFW - Allow Kubernetes API
+      ufw:
+        rule: Allow
+        port: '6443'
+        proto: tcp
+      when: inventory_hostname in groups['control-plane']
+
+    - name: Configure UFW - Allow Kubelet API
+      ufw:
+        rule: allow
+        port: '10250'
+        proto: tcp
+
+    - name: Configure UFW - Allow kubelet Read-Only
+      ufw:
+        rule: allow
+        port: '10255'
+        proto: tcp
+      when: inventory_hostname in groups['control-plane']
+
+    - name: Configure UFW - Allow NodePort Services
+      ufw:
+        rule: allow
+        port: '30000:32767'
+        proto: tcp
+
+    - name: Configure UFW - Allow NodePort Services UDP
+      ufw:
+        rule: allow
+        port: '30000:32767'
+        proto: udp
+
+    - name: Enable UFW
+      ufw:
+        state: enabled
+        policy: deny
+        direction: incoming
+
+    - name: Install containerd prerequisites
+      apt:
+        name:
+          - containerd
+          - runc
+        state: present
+
+    - name: Create containerd configuration directory
+      file:
+        path: /etc/containerd
+        state: directory
+        mode: '0755'
+
+    - name: Generate default containerd configuration
+      command: containerd config default
+      register: containerd_config
+      changed_when: false
+
+    - name: Save comtainerd configuration
+      copy:
+        content: "{{ containerd_config.stdout }}"
+        dest: /etc/containerd/config.toml
+        mode: '0644'
+      when: containerd_config.stdout != ""
+
+    - name: Configure containerd to use systemd cgroup
+      replace:
+        path: /etc/containerd/config.toml
+        regexp: 'SystemdCgroup = false'
+        replace: 'SystemdCgroup = true'
+
+    - name: Restart containerd
+      systemd:
+        name: containerd
+        state: restarted
+        enabled: yes
+        daemon_reload: yes
+
+    - name: Add Kubernetes apt key
+      shell: |
+        curl -fsSL https://pkgs.k8s.io/core:/stable:/v{{ kubernetes_version }}/deb/Release.key | gpg --dearmor -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+      args:
+        creates: /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+
+    - name: Add Kubernetes repository
+      copy:
+        content: |
+          deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/v{{ kubernetes_version }}/dev /
+        dest: /etc/apt/sources.list.d/kubernetes.list
+        mode: '0644'
+
+    - name: Update apt cache again
+      apt:
+        name:
+          - kubelet
+          - kubeadm
+          - kubectl
+        state: present
+        force: yes
+
+    - name: Hold Kubernetes packages
+      dpkg_selections:
+        name: "{{ item }}"
+        selection: Hold
+      loop:
+        - kubelet
+        - kubeadm
+        - kubectl
+
+    - name: Enable kubelet service
+      systemd:
+        name: kubelet
+        enabled: yes
+        state: started
+        daemon_reload: yes
+
+    - name: Set node hostname
+      hostname:
+        name: "{{ node_name | default(inventory_hostname) }}"
+      
+    - name: Update /etc/hosts with node entries
+      lineinfile:
+        path: /etc/hosts
+        regexp: ".*{{ item.value.name }}$"
+        line: "{{ item.value.ip_address }} {{ item.value.name }}"
+        state: present
+      loop: "{{ lookup('dict', hostvars) | list }}"
+      when:
+        - item.value.node_ip is defined
+        - item.value.node_name is defined
+      vars:
+        ansible_connection: local
+
+    - name: Wait for kubelet to be ready
+      systemd:
+        name: kubelet
+      register: kubelet_status
+      until: kubelet_status.status.ActiveState == "active"
+      retries: 10
+      delay: 5
+
+- name: Initialize Control plane
+  hosts: control-plane
+  become: yes
+  run_once: true
+  vars:
+    first_control_plane: "{{ groups['control-plane'][0] }}"
+
+  tasks:
+    - name: Initialize Kubernetes cluster on first control plane
+      command: |
+        kubeadm init --control-plane-endpoint={{ hostvars[first_control_plane].node_ip }}:6443 \
+        --pod-network-cidr={{ pod_network_cidr }} \
+        --service-cidr{{ serivce_cidr }}
+      when: inventory_hostname == first_control_plane
+      register: kubeadm_init
+      changed_when: false
+
+    - name: Create .kube directory
+      file:
+        path: /home/ubuntu/.kube
+        state: directory
+        owner: ubuntu
+        group: ubuntu
+        mode: '0755'
+
+    - name: Copy admin kubeconfig for ubuntu user
+      copy:
+        src: /etc/kubernetes/admin.conf
+        dest: /home/ubuntu/.kube/config
+        remote_src: yes
+        owner: ubuntu
+        group: ubuntu
+        mode: '0644'
+      when: inventory_hostname == first_control_plane
+
+    - name: Save join command for control plane Nodes
+      command: kubeadm token create --print-join-command
+      register: control_plane_join_command
+      when: inventory_hostname == first_control_plane
+
+    - name: Save join command for worker Nodes
+      command: kubeadm token create --print-join-command
+      register: worker_join_command
+      when: inventory_hostname == first_control_plane
+
+    - name: Store join command locally
+      local_action:
+        module: copy
+        content: |
+          # Control Plane Join command
+          {{ control_plane_join_command.stdout }} --control-plane --certificate-key {{ certificate_key.stdout }}
+
+          # Worker Join Command
+          {{ worker_join_command.stdout }}
+        dest: "./join-commands.txt"
+      when: inventory_hostname == first_control_plane
+
+    - name: Install Calico network plugin
+      command: kubectl apply -f https://raw.githubusercontent.com/projectcalico/calico/v3.27/manifests/calico.yaml
+      environment:
+        KUBECONFIG: /etc/kubernetes/admin.conf
+      when: inventory_hostname == first_control_plane
+      register: calico_install
+
+    - name: Join Worker Nodes
+      hosts: workers
+      become: yes
+      vars:
+        join_command: "{{ hostvars[groups['control-plane'][0]]['worker_join_command'].stdout }}"
+
+      tasks:
+        - name: Join cluster as worker
+          command: "{{ join_command }}"
+          register: join_result
+          until: join_result.rc == 0
+          retries: 5
+          delay: 10
+
+- name: Post-configuration
+  hosts: control-plane
+  become: yes
+  run_once: yes
+
+  tasks:
+    - name: Get all nodes status
+      command: kubectl get nodes
+      register: nodes_status
+      environment:
+        KUBECONFIG: /etc/kubernetes/admin.conf
+      until: nodes_status.stdout.find("NotReady") == -1
+      retries: 30
+      delay: 10
+
+    - name: Display cluster status
+      debug:
+        msg:
+          - "Kubernetes Cluster Setup Complete!"
+          - "Nodes: {{ nodes_status.stdout }}"
+          - "Use 'kubectl get nodes' to check status"
+          - "Control plane node: {{ groups['control-plane'][0] }}"
+          

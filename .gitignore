@@ -1,0 +1,23 @@
+# Terraform
+.terraform/
+terraform.tfstate*
+*.tfstate
+*.tfstate.backup
+*.tfvars
+terraform.tfvars
+*.plan
+
+# Ansible
+ansible/inventory/
+join-command.txt
+join-commands.txt
+*.retry
+
+# SSH Keys
+*.pem
+*.key
+*.ppk
+
+# Logs
+*.log
+debug.log
